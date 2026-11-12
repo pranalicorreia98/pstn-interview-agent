@@ -174,7 +174,9 @@ function adaptiveGraceMs(text, baseMs) {
     return Math.round(baseMs * 1.6);                   // mid-thought — give more time
   }
   if (/[.!?]["')\]]*$/.test(t)) {
-    return Math.max(1300, Math.round(baseMs * 0.75));  // clear sentence end — respond sooner
+    // Floor of 1.3 s, but never above the base itself, so a short base (PSTN fitment)
+    // isn't pushed back up; bases >= 1734 ms (all Zoom modes) are unaffected.
+    return Math.max(Math.min(1300, baseMs), Math.round(baseMs * 0.75));  // clear sentence end — respond sooner
   }
   return baseMs;
 }
@@ -1424,6 +1426,9 @@ class InterviewBrainService {
         logger.info('Barge-in: candidate interrupted — aborting bot turn');
         bargeInActive = true;                 // suppress the stale TTS flushed echo-cooldown
         if (pendingLLMAbort) { try { pendingLLMAbort.abort(); } catch (e) { /* ignore */ } }
+        // Finish the cut-off turn now — otherwise 'flushed' waits out the whole clip and the
+        // candidate's replies meanwhile are dropped as "turn already in progress".
+        if (tts && tts.cancelPlayback) tts.cancelPlayback();
         isBotSpeaking = false;                // open the gate so sendAudio() forwards their words
         sttPausedUntil = 0;                   // lift any echo cooldown immediately
         return true;
@@ -1549,7 +1554,7 @@ class InterviewBrainService {
         autoGreet: true,
         awaitReplyAfterGreeting: true, // speak the reminder, then wait for their reply
         reminderMode: true,            // one ack then wrap up (see createSession)
-        sttEndpointing: 700, sttUtteranceEndMs: 3000, answerGraceMs: 1800,
+        sttEndpointing: 500, sttUtteranceEndMs: 2000, answerGraceMs: 800,
         cameraLines: null,
       };
     }
@@ -1596,7 +1601,7 @@ class InterviewBrainService {
         autoGreet: true,
         awaitReplyAfterGreeting: true,
         llmDrivenClose: true,        // LLM ends with a tailored closing + <<END_CALL>>
-        sttEndpointing: 800, sttUtteranceEndMs: 5000, answerGraceMs: 2500,
+        sttEndpointing: 600, sttUtteranceEndMs: 3000, answerGraceMs: 1200,
         cameraLines: null,
       };
     }
@@ -1668,9 +1673,13 @@ class InterviewBrainService {
       // Opening that invites a reply ("now, or use the link?") → greet, then WAIT for the
       // candidate before question one, instead of talking over the consent ask.
       awaitReplyAfterGreeting: !!opening,
-      sttEndpointing: stage === 'fitment' ? 700 : 800,
-      sttUtteranceEndMs: stage === 'fitment' ? 3000 : 5000,
-      answerGraceMs: stage === 'fitment' ? 1800 : 2500,
+      // Fitment answers are a few words ("10 lakhs", "thirty days"): respond quickly.
+      // Was 700 / 1800 — measured ~2 s of dead air before the LLM was even called. A
+      // trailing "and"/"um" still stretches the grace (TURN_ADAPTIVE), and barge-in
+      // recovers if someone is cut off mid-thought.
+      sttEndpointing: stage === 'fitment' ? 500 : 800,
+      sttUtteranceEndMs: stage === 'fitment' ? 2000 : 5000,
+      answerGraceMs: stage === 'fitment' ? 800 : 2500,
       cameraLines: null // no camera on a phone call
     };
   }

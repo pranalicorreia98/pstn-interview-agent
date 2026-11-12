@@ -40,6 +40,16 @@ const BARGE_VAD_RMS = parseInt(process.env.BARGE_VAD_RMS) || 800;     // per-fra
 const BARGE_MIN_FRAMES = parseInt(process.env.BARGE_MIN_FRAMES) || 4; // net voiced frames (leaky) to fire a barge-in
 const BARGE_RESUME_MS = parseInt(process.env.BARGE_RESUME_MS) || 600; // drop bot audio this long after a barge-in
 const BARGE_DEBUG = String(process.env.BARGE_DEBUG || 'on').toLowerCase() === 'on'; // log candidate RMS while bot speaks (tuning)
+// Guards learned from live calls, where barge-in fired on nearly every call for the wrong reason:
+//  - the candidate's "Hello?" on picking up cut the opening off as it started -> ignore the
+//    first BARGE_HOLDOFF_MS of each bot utterance;
+//  - it fired while the LLM was still thinking (no bot audio yet), aborting the reply and
+//    then the fallback line too -> only while bot frames are actually going out;
+//  - BARGE_MIN_FRAMES=2 meant 20 ms of line noise was enough -> also require
+//    BARGE_MIN_VOICED_MS of net voiced audio.
+const BARGE_HOLDOFF_MS = parseInt(process.env.BARGE_HOLDOFF_MS) || 1200;
+const BARGE_MIN_VOICED_MS = parseInt(process.env.BARGE_MIN_VOICED_MS) || 200;
+const BOT_AUDIO_GAP_MS = 300; // a gap this long between bot frames starts a new utterance
 
 class PhoneAgentService {
   constructor() {
@@ -151,25 +161,29 @@ class PhoneAgentService {
           resetInactivityTimer();
           const buf = Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength);
           // Barge-in: candidate talking over the bot -> silence the bot + interrupt the brain.
-          if (BARGE_IN && call.session.isBotSpeaking && call.session.isBotSpeaking()) {
+          const now = Date.now();
+          const botAudible = now < (call.botAudioLastAt || 0);
+          const pastHoldoff = now - (call.botUtteranceStartAt || 0) >= BARGE_HOLDOFF_MS;
+          if (BARGE_IN && botAudible && pastHoldoff && call.session.isBotSpeaking && call.session.isBotSpeaking()) {
             const rms = this._frameRms(frame);
+            const frameMs = frame.samplesPerChannel ? (frame.samplesPerChannel / frame.sampleRate) * 1000 : 10;
+            const minFrames = Math.max(BARGE_MIN_FRAMES, Math.ceil(BARGE_MIN_VOICED_MS / frameMs));
             // Leaky voiced counter — tolerant of brief dips between syllables (a strict
             // consecutive count often never reaches the threshold on real speech).
             if (rms >= BARGE_VAD_RMS) {
-              call.bargeVoiced = Math.min((call.bargeVoiced || 0) + 1, BARGE_MIN_FRAMES * 3);
+              call.bargeVoiced = Math.min((call.bargeVoiced || 0) + 1, minFrames * 3);
             } else {
               call.bargeVoiced = Math.max((call.bargeVoiced || 0) - 1, 0);
             }
             // Tuning: log candidate RMS while the bot speaks (throttled), so the threshold
             // can be calibrated to this phone line. Turn off with BARGE_DEBUG=off.
             if (BARGE_DEBUG && rms > 150) {
-              const now = Date.now();
               if (!call.lastRmsLog || now - call.lastRmsLog > 400) {
                 call.lastRmsLog = now;
                 logger.info('barge VAD', { rms: Math.round(rms), thr: BARGE_VAD_RMS, voiced: call.bargeVoiced });
               }
             }
-            if (call.bargeVoiced >= BARGE_MIN_FRAMES) {
+            if (call.bargeVoiced >= minFrames) {
               call.bargeVoiced = 0;
               logger.info('Barge-in detected — stopping bot', { roomName, rms: Math.round(rms) });
               this._stopBotAudio(call);
@@ -278,7 +292,18 @@ class PhoneAgentService {
       for (let offset = 0; offset < s.length; offset += OUT_FRAME_SAMPLES) {
         const chunk = s.slice(offset, Math.min(offset + OUT_FRAME_SAMPLES, s.length));
         call.playout = call.playout
-          .then(() => call.audioSource && !call.bargeInStop && call.audioSource.captureFrame(new AudioFrame(chunk, OUTPUT_RATE, 1, chunk.length)))
+          .then(() => {
+            if (!call.audioSource || call.bargeInStop) return;
+            // Track when this frame will actually be HEARD (AudioSource buffers ahead, so
+            // capture time leads playback): frames play back to back from botAudioLastAt.
+            // Barge-in only applies while that's in the future, and the pickup-"Hello?"
+            // holdoff counts from when the utterance becomes audible.
+            const now = Date.now();
+            const playAt = Math.max(now, call.botAudioLastAt || 0);
+            if (playAt - (call.botAudioLastAt || 0) > BOT_AUDIO_GAP_MS) call.botUtteranceStartAt = playAt;
+            call.botAudioLastAt = playAt + (chunk.length / OUTPUT_RATE) * 1000;
+            return call.audioSource.captureFrame(new AudioFrame(chunk, OUTPUT_RATE, 1, chunk.length));
+          })
           .catch(err => logger.error('Error publishing audio', { error: err.message }));
       }
     }
@@ -302,6 +327,7 @@ class PhoneAgentService {
     let cleared = false;
     try { if (call.audioSource && call.audioSource.clearQueue) { call.audioSource.clearQueue(); cleared = true; } } catch (e) { /* not all SDK versions */ }
     logger.info('Barge-in: stopped bot audio', { clearQueue: cleared });
+    call.botAudioLastAt = Date.now(); // queued audio is gone: nothing more is audible
     if (call.bargeResetTimer) clearTimeout(call.bargeResetTimer);
     call.bargeResetTimer = setTimeout(() => { call.bargeInStop = false; }, BARGE_RESUME_MS);
   }

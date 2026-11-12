@@ -151,6 +151,54 @@ function stripSsml(text) {
 }
 
 /**
+ * Google returns LINEAR16 as a complete WAV file. Return just the PCM samples: walk the
+ * RIFF chunks to 'data' (the header isn't always exactly 44 bytes). Buffers without a
+ * RIFF header are returned unchanged.
+ */
+function stripWavHeader(buf) {
+  if (!buf || buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    return buf;
+  }
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString('ascii', offset, offset + 4);
+    const size = buf.readUInt32LE(offset + 4);
+    if (id === 'data') {
+      const end = Math.min(buf.length, offset + 8 + size);
+      return buf.subarray(offset + 8, end - ((end - offset - 8) % 2));
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return buf.subarray(44); // malformed: fall back to the canonical header size
+}
+
+// Short lines repeat constantly ("Got it.", "Noted.", fixed fitment questions, the
+// fallback line), so their audio is cached per voice — skips ~0.4 s of synth per turn.
+const PHRASE_CACHE_MAX_CHARS = 120;
+const PHRASE_CACHE_MAX_ENTRIES = 300;
+const phraseCache = new Map();
+
+/**
+ * Split long plain text into sentence-sized parts for parallel synthesis. Short text and
+ * SSML (tags can't be split safely) stay whole; fragments under 25 chars join the next.
+ */
+function splitForSynthesis(text) {
+  if (text.length <= 120 || /^\s*<speak[\s>]/i.test(text)) return [text];
+  const sentences = text.match(/[^.!?]+(?:[.!?]+["')\]]*|$)\s*/g) || [text];
+  const parts = [];
+  let cur = '';
+  for (const s of sentences) {
+    cur += s;
+    if (cur.trim().length >= 25) { parts.push(cur.trim()); cur = ''; }
+  }
+  if (cur.trim()) {
+    if (parts.length) parts[parts.length - 1] += ' ' + cur.trim();
+    else parts.push(cur.trim());
+  }
+  return parts;
+}
+
+/**
  * GoogleTTSStream - Mimics Deepgram's LiveTTS interface
  *
  * Events emitted:
@@ -181,6 +229,7 @@ class GoogleTTSStream extends EventEmitter {
     this.isSynthesizing = false;
     this.flushedTimer = null; // Fires 'flushed' once queued audio has finished playing
     this.playbackEndsAt = 0;  // Epoch ms when all audio sent so far finishes playing in the meeting
+    this.generation = 0;      // Bumped by cancelPlayback(); in-flight synth for an older value is dropped
 
     // Audio chunking settings (match Deepgram's ~100ms chunks)
     this.chunkSize = Math.floor(sampleRate * 0.1) * 2; // 100ms of 16-bit audio
@@ -269,6 +318,7 @@ class GoogleTTSStream extends EventEmitter {
     const textToSynthesize = this.pendingText;
     this.pendingText = '';
     this.isSynthesizing = true;
+    const generation = this.generation; // cancelPlayback() bumps this; stale work stops emitting
 
     // Timing: track TTS API call latency
     const ttsStartTime = Date.now();
@@ -281,54 +331,56 @@ class GoogleTTSStream extends EventEmitter {
         authMethod: this.useRestApi ? 'REST API' : 'SDK',
       });
 
-      let audioBuffer;
-      try {
-        audioBuffer = await this._synthesize(textToSynthesize);
-      } catch (synthErr) {
-        // Safety net: if an HD voice fails (bad name / unavailable / quota),
-        // fall back to the language's Wavenet voice so the call never breaks.
-        const base = LANGUAGE_VOICE_MAP[this.languageCode] || LANGUAGE_VOICE_MAP['en-IN'];
-        const isWavenet = this.voiceName === base.voice || this.voiceName === base.voiceFemale;
-        if (!isWavenet) {
-          logger.warn('HD voice synth failed — falling back to Wavenet', {
-            failedVoice: this.voiceName, fallback: base.voice, error: synthErr.message,
-          });
-          this.voiceName = base.voice; // sticky for the rest of this stream
-          audioBuffer = await this._synthesize(textToSynthesize);
-        } else {
-          throw synthErr;
+      // Long text (the opening, the closing) is split into sentences synthesized in
+      // parallel and played in order, so the first audio arrives after one short synth
+      // (~0.8 s) instead of one long one (~2.4 s of dead air when the candidate picks up).
+      const parts = splitForSynthesis(textToSynthesize);
+      const pending = parts.map(p => this._synthesizeOne(p));
+      // Parts we never await (turn cancelled first) must not surface as unhandled rejections
+      pending.forEach(p => p.catch(() => {}));
+
+      let playbackMs = 0;
+      let sendStartTime = null;
+      let totalBytes = 0;
+      for (let n = 0; n < pending.length; n++) {
+        const audioBuffer = await pending[n];
+        if (generation !== this.generation) break; // barge-in cancelled this turn
+        if (!audioBuffer || audioBuffer.length === 0) {
+          throw new Error('No audio content in response');
         }
-      }
+        if (n === 0) {
+          logger.info('Speech synthesized', {
+            audioBytes: audioBuffer.length,
+            durationMs: Math.round((audioBuffer.length / 2) / this.sampleRate * 1000),
+            apiLatencyMs: Date.now() - ttsStartTime,
+            parts: parts.length,
+          });
+          sendStartTime = Date.now();
+        }
+        totalBytes += audioBuffer.length;
+        playbackMs += Math.round((audioBuffer.length / 2) / this.sampleRate * 1000);
 
-      const ttsEndTime = Date.now();
-      const ttsLatencyMs = ttsEndTime - ttsStartTime;
+        // Emit audio in chunks to match Deepgram's streaming behavior
+        // This provides smoother playback and allows for interruption
+        for (let i = 0; i < audioBuffer.length; i += this.chunkSize) {
+          if (generation !== this.generation) break;
+          const chunk = audioBuffer.slice(i, Math.min(i + this.chunkSize, audioBuffer.length));
+          this.emit('audio', chunk);
 
-      if (!audioBuffer || audioBuffer.length === 0) {
-        throw new Error('No audio content in response');
-      }
-
-      logger.info('Speech synthesized', {
-        audioBytes: audioBuffer.length,
-        durationMs: Math.round((audioBuffer.length / 2) / this.sampleRate * 1000),
-        apiLatencyMs: ttsLatencyMs,
-      });
-
-      // Emit audio in chunks to match Deepgram's streaming behavior
-      // This provides smoother playback and allows for interruption
-      const playbackMs = Math.round((audioBuffer.length / 2) / this.sampleRate * 1000);
-      const sendStartTime = Date.now();
-      for (let i = 0; i < audioBuffer.length; i += this.chunkSize) {
-        const chunk = audioBuffer.slice(i, Math.min(i + this.chunkSize, audioBuffer.length));
-        this.emit('audio', chunk);
-
-        // Small delay between chunks to simulate streaming
-        // This prevents buffer overflow and allows for interruption handling
-        if (i + this.chunkSize < audioBuffer.length) {
-          await this._sleep(10);
+          // Small delay between chunks to simulate streaming
+          // This prevents buffer overflow and allows for interruption handling
+          if (i + this.chunkSize < audioBuffer.length) {
+            await this._sleep(10);
+          }
         }
       }
 
       this.isSynthesizing = false;
+      // Cancelled mid-turn: cancelPlayback() already emitted 'flushed' for it
+      if (generation !== this.generation) return;
+      if (parts.length > 1) {
+        logger.info('Speech synthesized (all parts)', { parts: parts.length, audioBytes: totalBytes, durationMs: playbackMs });
+      }
 
       // Chunks go out ~10x faster than real time, but Zoom plays them at real time.
       // Emitting 'flushed' now told the voice agent the bot had stopped talking while
@@ -357,6 +409,68 @@ class GoogleTTSStream extends EventEmitter {
       });
       this.emit('error', error);
     }
+  }
+
+  /**
+   * Synthesize one piece of text to raw PCM: served from the short-phrase cache when
+   * possible, WAV header stripped, with the HD -> Wavenet safety net. @private
+   */
+  async _synthesizeOne(text) {
+    const cacheKey = text.length <= PHRASE_CACHE_MAX_CHARS
+      ? `${this.voiceName}|${this.languageCode}|${this.sampleRate}|${text}` : null;
+    if (cacheKey && phraseCache.has(cacheKey)) {
+      const hit = phraseCache.get(cacheKey);
+      phraseCache.delete(cacheKey); // LRU: re-insert as most recent
+      phraseCache.set(cacheKey, hit);
+      return hit;
+    }
+
+    let audioBuffer;
+    try {
+      audioBuffer = await this._synthesize(text);
+    } catch (synthErr) {
+      // Safety net: if an HD voice fails (bad name / unavailable / quota),
+      // fall back to the language's Wavenet voice so the call never breaks.
+      const base = LANGUAGE_VOICE_MAP[this.languageCode] || LANGUAGE_VOICE_MAP['en-IN'];
+      const isWavenet = this.voiceName === base.voice || this.voiceName === base.voiceFemale;
+      if (!isWavenet) {
+        logger.warn('HD voice synth failed — falling back to Wavenet', {
+          failedVoice: this.voiceName, fallback: base.voice, error: synthErr.message,
+        });
+        this.voiceName = base.voice; // sticky for the rest of this stream
+        audioBuffer = await this._synthesize(text);
+      } else {
+        throw synthErr;
+      }
+    }
+
+    // LINEAR16 comes back as a WAV file; its 44-byte header played as PCM is a
+    // near-full-scale click at the start of every sentence. Keep only the samples.
+    audioBuffer = stripWavHeader(audioBuffer);
+
+    if (cacheKey && audioBuffer.length) {
+      phraseCache.set(cacheKey, audioBuffer);
+      if (phraseCache.size > PHRASE_CACHE_MAX_ENTRIES) phraseCache.delete(phraseCache.keys().next().value);
+    }
+    return audioBuffer;
+  }
+
+  /**
+   * Barge-in: drop whatever this stream is still synthesizing/emitting and report the
+   * turn finished NOW. Without this, 'flushed' waited out the full length of the clip
+   * that was cut off (15 s for an opening), and the candidate's replies in between were
+   * dropped as "turn already in progress".
+   */
+  cancelPlayback() {
+    this.generation++;
+    this.pendingText = '';
+    this.isSynthesizing = false;
+    this.playbackEndsAt = 0;
+    if (this.flushedTimer) {
+      clearTimeout(this.flushedTimer);
+      this.flushedTimer = null;
+    }
+    setImmediate(() => this.emit('flushed'));
   }
 
   /** Dispatch to REST or SDK synth. @private */
