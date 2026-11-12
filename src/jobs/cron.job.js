@@ -18,6 +18,11 @@ class CronJob {
     this.intervalId = null;
     this.isRunning = false;
     this.lastRunTime = null;
+    // Calls due within the fetch window wait here until their exact scheduled_for, so they
+    // ring on time instead of up to FETCH_WINDOW_MINUTES early. id -> { timer, scheduledFor }.
+    // The row is NOT claimed until the timer fires: a restart or a reschedule in between
+    // just leaves it 'scheduled' for the next poll to pick up again.
+    this.dueTimers = new Map();
   }
 
   /**
@@ -49,6 +54,8 @@ class CronJob {
       this.intervalId = null;
       logger.info('Cron job stopped');
     }
+    for (const { timer } of this.dueTimers.values()) clearTimeout(timer);
+    this.dueTimers.clear();
   }
 
   /**
@@ -60,6 +67,7 @@ class CronJob {
       intervalMinutes: this.intervalMinutes,
       lastRunTime: this.lastRunTime,
       activeCallCount: phoneAgentService.getActiveCallCount(),
+      callsWaitingForScheduledTime: this.dueTimers.size,
     };
   }
 
@@ -108,6 +116,13 @@ class CronJob {
 
       // Process interviews (respecting concurrent call limit)
       for (const interview of interviews) {
+        // Not due yet (inside the look-ahead window): dial at its exact time instead of now
+        const dueInMs = new Date(interview.scheduled_for).getTime() - Date.now();
+        if (dueInMs > 1000) {
+          this.scheduleAtDueTime(interview, dueInMs);
+          continue;
+        }
+
         if (!phoneAgentService.canAcceptCall()) {
           logger.info('Reached max concurrent calls - deferring remaining interviews');
           break;
@@ -130,6 +145,61 @@ class CronJob {
       logger.error('Cron cycle error', { error: err.message });
     } finally {
       this.isRunning = false;
+    }
+  }
+
+  /**
+   * Arm (or re-arm, if the row was rescheduled) a timer that dials this interview at its
+   * scheduled_for. Idempotent across poll cycles.
+   */
+  scheduleAtDueTime(interview, dueInMs) {
+    const existing = this.dueTimers.get(interview.id);
+    if (existing && existing.scheduledFor === interview.scheduled_for) return;
+    if (existing) clearTimeout(existing.timer);
+
+    const timer = setTimeout(() => this.dialWhenDue(interview.id, interview.scheduled_for), dueInMs);
+    this.dueTimers.set(interview.id, { timer, scheduledFor: interview.scheduled_for });
+    logger.info('Phone interview queued to ring at its scheduled time', {
+      interviewId: interview.id,
+      scheduledFor: interview.scheduled_for,
+      inSeconds: Math.round(dueInMs / 1000),
+    });
+  }
+
+  /**
+   * Timer fired at scheduled_for: re-read the row (it may have been cancelled, deleted,
+   * rescheduled or already handled) and dial it now. Anything we can't do right now is
+   * left as 'scheduled' for the next poll.
+   */
+  async dialWhenDue(interviewId, scheduledFor) {
+    this.dueTimers.delete(interviewId);
+    let interview;
+    try {
+      interview = await databaseService.getInterviewById(interviewId);
+    } catch (err) {
+      // DB blip: the row is still 'scheduled', so the next poll dials it (a minute late at worst)
+      logger.warn('Could not re-read queued phone interview — leaving for the next poll', { interviewId, error: err.message });
+      return;
+    }
+    try {
+      if (!interview || interview.status !== 'scheduled' || interview.deleted) {
+        logger.info('Queued phone interview no longer scheduled — not dialing', { interviewId, status: interview?.status });
+        return;
+      }
+      if (new Date(interview.scheduled_for).getTime() !== new Date(scheduledFor).getTime()) {
+        logger.info('Queued phone interview was rescheduled — next poll will queue the new time', { interviewId });
+        return;
+      }
+      if (!telephonyService.isWithinBusinessHours() || !phoneAgentService.canAcceptCall()) {
+        logger.info('Queued phone interview due but cannot dial right now — leaving for the next poll', { interviewId });
+        return;
+      }
+      logger.info('Phone interview due — dialing', { interviewId, scheduledFor, lateMs: Date.now() - new Date(scheduledFor).getTime() });
+      await this.processInterview(interview);
+    } catch (err) {
+      logger.error('Error dialing queued phone interview', { interviewId, error: err.message });
+      // Same as the poll loop: mark failed so it isn't retried in a tight loop
+      await databaseService.markCallFailed(interviewId, 'failed', err.message).catch(() => {});
     }
   }
 
