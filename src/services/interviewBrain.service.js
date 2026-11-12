@@ -1019,14 +1019,17 @@ class InterviewBrainService {
       for (let attempt = 0; attempt <= APP_MAX_RETRIES; attempt++) {
         try {
           isBotSpeaking = true;
-          const abortController = new AbortController();
+          // fastTurns (PSTN): the reply may already be streaming — started speculatively
+          // during the answer-grace wait for exactly this text (see startPrefetch).
+          const prefetched = attempt === 0 ? takePrefetch(userText) : null;
+          const abortController = prefetched ? prefetched.controller : new AbortController();
           pendingLLMAbort = abortController;
 
           // Timing: track LLM response time
           const llmStartTime = Date.now();
 
           // Call DeepSeek API with streaming
-          const stream = await deepseek.chat.completions.create({
+          const stream = prefetched ? prefetchStream(prefetched) : await deepseek.chat.completions.create({
             model: deepseekModel,
             messages: llmMessages(),
             max_tokens: 256,
@@ -1035,7 +1038,10 @@ class InterviewBrainService {
           }, { signal: abortController.signal });
 
           const llmFirstChunkTime = Date.now();
-          logger.info('LLM stream started', { latencyMs: llmFirstChunkTime - llmStartTime });
+          logger.info('LLM stream started', {
+            latencyMs: llmFirstChunkTime - llmStartTime,
+            ...(prefetched && { prefetched: true, headStartMs: llmStartTime - prefetched.startedAt, chunksReady: prefetched.chunks.length })
+          });
 
           let response = '';
           const streamTts = String(process.env.TTS_STREAMING || '').toLowerCase() === 'on';
@@ -1244,14 +1250,76 @@ class InterviewBrainService {
     let answerGraceTimer = null;
     let lastCandidateSpeechAt = 0; // Last STT words (interim or final) — "is the candidate talking?"
 
+    // --- Speculative reply (config.fastTurns — PSTN only; inert when unset) ---
+    // The grace wait and the LLM used to run back to back (~0.8 s + ~1 s of silence).
+    // Start the LLM as soon as the answer looks finished; if the grace passes with no new
+    // words, processUserTurn consumes this already-running stream instead of a new call.
+    // If the candidate keeps talking it's aborted. Nothing is spoken or added to history
+    // until the turn is actually committed.
+    let prefetch = null; // { text, controller, chunks, done, error, wake, startedAt }
+    const cancelPrefetch = () => {
+      if (!prefetch) return;
+      try { prefetch.controller.abort(); } catch (e) { /* ignore */ }
+      prefetch = null;
+    };
+    const startPrefetch = (text) => {
+      cancelPrefetch();
+      // History trimming (>21 messages) would change the prompt — just skip the head start
+      if (!config.fastTurns || !text || conversationHistory.length > 21) return;
+      const pf = { text, controller: new AbortController(), chunks: [], done: false, error: null, wake: null, startedAt: Date.now() };
+      prefetch = pf;
+      (async () => {
+        try {
+          const stream = await deepseek.chat.completions.create({
+            model: deepseekModel,
+            messages: [...llmMessages(), { role: 'user', content: text }],
+            max_tokens: 256,
+            temperature: llmTemperature,
+            stream: true
+          }, { signal: pf.controller.signal });
+          for await (const chunk of stream) {
+            pf.chunks.push(chunk);
+            if (pf.wake) { pf.wake(); pf.wake = null; }
+          }
+        } catch (err) {
+          pf.error = err;
+        }
+        pf.done = true;
+        if (pf.wake) { pf.wake(); pf.wake = null; }
+      })();
+    };
+    // Hand the prefetch to the turn if it was started for exactly this text
+    const takePrefetch = (text) => {
+      const pf = prefetch;
+      prefetch = null;
+      if (pf && pf.text === text && !pf.error) return pf;
+      if (pf) { try { pf.controller.abort(); } catch (e) { /* ignore */ } }
+      return null;
+    };
+    // Replays the chunks buffered so far, then follows the live stream
+    const prefetchStream = (pf) => ({
+      async *[Symbol.asyncIterator]() {
+        let i = 0;
+        while (true) {
+          if (i < pf.chunks.length) { yield pf.chunks[i++]; continue; }
+          if (pf.done) {
+            if (pf.error && !pf.controller.signal.aborted) throw pf.error; // -> normal retry path
+            return;
+          }
+          await new Promise(resolve => { pf.wake = resolve; });
+        }
+      }
+    });
+
     const commitAnswer = (trigger) => {
       if (answerGraceTimer) { clearTimeout(answerGraceTimer); answerGraceTimer = null; }
       const userText = currentTranscript.trim();
-      if (!userText) return;
+      if (!userText) { cancelPrefetch(); return; }
       // Same gate as sendAudio(): text that surfaces while the bot is talking is echo
       if (isBotSpeaking || Date.now() < sttPausedUntil) {
         logger.info('Answer discarded — bot speaking or in echo cooldown', { trigger, text: userText.substring(0, 60) });
         currentTranscript = '';
+        cancelPrefetch();
         return;
       }
       logger.info('Candidate finished answering — processing', { trigger, text: userText });
@@ -1269,6 +1337,7 @@ class InterviewBrainService {
       if (answerGraceTimer) {
         clearTimeout(answerGraceTimer);
         answerGraceTimer = null;
+        cancelPrefetch(); // the answer is growing — the speculative reply is for stale text
         logger.info('Candidate resumed speaking — extending answer', { text: transcript.substring(0, 60) });
       }
 
@@ -1307,11 +1376,16 @@ class InterviewBrainService {
 
         // speech_final means the user paused — give them grace to continue. With
         // TURN_ADAPTIVE=on the grace flexes with how "finished" their words sound.
-        if (data.speech_final && currentTranscript.trim()) {
+        // fastTurns: a final that ends a sentence counts too — Deepgram sometimes finalizes
+        // "…hybrid work model." without speech_final, leaving only the utterance_end
+        // fallback (~2 s). Any further words still cancel the grace, as above.
+        const sentenceEnd = config.fastTurns && /[.!?]["')\]]*$/.test(transcript.trim());
+        if ((data.speech_final || sentenceEnd) && currentTranscript.trim()) {
           const graceMs = String(process.env.TURN_ADAPTIVE || '').toLowerCase() === 'on'
             ? adaptiveGraceMs(currentTranscript, answerGraceMs)
             : answerGraceMs;
-          answerGraceTimer = setTimeout(() => commitAnswer('speech_final + grace'), graceMs);
+          answerGraceTimer = setTimeout(() => commitAnswer(data.speech_final ? 'speech_final + grace' : 'sentence_end + grace'), graceMs);
+          startPrefetch(currentTranscript.trim());
         }
       }
     });
@@ -1462,6 +1536,7 @@ class InterviewBrainService {
         if (backupCloseTimer) { clearTimeout(backupCloseTimer); backupCloseTimer = null; }
         if (screeningGreetTimer) { clearTimeout(screeningGreetTimer); screeningGreetTimer = null; }
         if (answerGraceTimer) { clearTimeout(answerGraceTimer); answerGraceTimer = null; }
+        cancelPrefetch();
         if (overtimeCloseTimer) { clearTimeout(overtimeCloseTimer); overtimeCloseTimer = null; }
 
         if (pendingLLMAbort) {
@@ -1555,6 +1630,7 @@ class InterviewBrainService {
         awaitReplyAfterGreeting: true, // speak the reminder, then wait for their reply
         reminderMode: true,            // one ack then wrap up (see createSession)
         sttEndpointing: 500, sttUtteranceEndMs: 2000, answerGraceMs: 800,
+        fastTurns: true,
         cameraLines: null,
       };
     }
@@ -1602,6 +1678,7 @@ class InterviewBrainService {
         awaitReplyAfterGreeting: true,
         llmDrivenClose: true,        // LLM ends with a tailored closing + <<END_CALL>>
         sttEndpointing: 600, sttUtteranceEndMs: 3000, answerGraceMs: 1200,
+        fastTurns: true,
         cameraLines: null,
       };
     }
@@ -1680,6 +1757,7 @@ class InterviewBrainService {
       sttEndpointing: stage === 'fitment' ? 500 : 800,
       sttUtteranceEndMs: stage === 'fitment' ? 2000 : 5000,
       answerGraceMs: stage === 'fitment' ? 800 : 2500,
+      fastTurns: true, // speculative reply during the grace wait + sentence-end turn detection
       cameraLines: null // no camera on a phone call
     };
   }
