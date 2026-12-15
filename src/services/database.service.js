@@ -77,6 +77,17 @@ class DatabaseService {
     }
   }
 
+  /** Cheapest possible round-trip for the dbHealth watchdog. Throws if the DB didn't answer. */
+  async ping() {
+    if (!this.supabase) throw new Error('Database service not initialized');
+    const { error } = await this.supabase.from(this.tableName).select('id').limit(1);
+    if (error) {
+      const e = new Error(error.message);
+      e.cause = error.details ? { message: String(error.details).split('\n')[0] } : undefined;
+      throw e;
+    }
+  }
+
   /**
    * Fetch scheduled PSTN interviews ready to dial.
    *

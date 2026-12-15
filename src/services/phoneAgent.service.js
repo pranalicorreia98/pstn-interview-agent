@@ -208,11 +208,18 @@ class PhoneAgentService {
 
       if (status === 'active') {
         startInterview('active-on-subscribe');
-      } else {
-        // Insurance: if the answer attribute never arrives but the call is up, start
-        // anyway rather than sit silent. A real answer fires 'active' well before this.
-        const t = setTimeout(() => startInterview('answer-fallback'), 20000);
-        call.timers.push(t);
+      } else if (!call.answerDeadline) {
+        // Never greet on a timer. The old 20s "answer-fallback" started the interview
+        // while the phone was still ringing (2026-11-17: greeted 4s before the pickup)
+        // and talked to unanswered phones (2026-12-15). Every real answer in the logs
+        // fired sip.callStatus='active'. LiveKit's ringingTimeout normally drops an
+        // unanswered call; this is only a backstop if that signal is lost.
+        call.answerDeadline = setTimeout(() => {
+          if (call.session || call.ended) return;
+          logger.warn('Call never reported active — ending as no answer', { roomName });
+          this.endCall(roomName, 'no_answer');
+        }, (telephonyService.ringingTimeoutSeconds + 15) * 1000);
+        call.timers.push(call.answerDeadline);
       }
     });
 
@@ -340,7 +347,7 @@ class PhoneAgentService {
     if (!call) return;
     // Remove first so the room's own Disconnected event doesn't end it twice
     this.activeCalls.delete(roomName);
-    call.ended = true; // stops a pending answer-fallback from starting a session on a dead call
+    call.ended = true; // stops a late 'active' or pending timer from starting a session on a dead call
 
     logger.info('Ending call', { roomName, reason });
 

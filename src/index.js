@@ -15,22 +15,33 @@ const interviewBrain = require('./services/interviewBrain.service');
 const transcriptService = require('./services/transcript.service');
 const cronJob = require('./jobs/cron.job');
 const callMonitorJob = require('./jobs/callMonitor.job');
+const dbHealth = require('./utils/dbHealth');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 
-// Health check
+// Liveness: always 200 while the process is up. A DB outage must NOT restart the pod
+// (it would drop live calls and can't fix the network) — see /ready.
 app.get('/health', (req, res) => {
+  const database = dbHealth.status();
   res.json({
-    status: 'ok',
+    status: database.healthy ? 'ok' : 'degraded',
     service: 'pstn-interview-agent',
     timestamp: new Date().toISOString(),
+    database,
     cronStatus: cronJob.getStatus(),
     callMonitorStatus: callMonitorJob.getStatus(),
     activeCalls: phoneAgentService.getActiveCallCount(),
   });
+});
+
+// Readiness: 503 once the database has been unreachable for a while, so the outage
+// shows as 0/1 READY in `kubectl get pods` instead of hiding behind a green /health.
+app.get('/ready', (req, res) => {
+  const database = dbHealth.status();
+  res.status(database.healthy ? 200 : 503).json({ ready: database.healthy, database });
 });
 
 // Get active calls
@@ -194,6 +205,7 @@ async function startApplication() {
       process.exit(1);
     }
     logger.info('Database connection successful');
+    dbHealth.start(() => databaseService.ping());
 
     // Initialize telephony
     logger.info('Initializing telephony service...');

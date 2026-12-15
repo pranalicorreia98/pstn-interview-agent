@@ -35,9 +35,11 @@ spec:
                 name: clikhire-pstn-env
           ports:
             - containerPort: 3000
+          # /ready -> 503 when Supabase has been unreachable 5+ min (pod shows 0/1 READY).
+          # Liveness stays on /health so a DB/network outage never restarts live calls.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 3000
             initialDelaySeconds: 10
             periodSeconds: 15
